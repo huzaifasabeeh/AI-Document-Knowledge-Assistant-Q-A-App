@@ -1,36 +1,57 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# DocMind Next.js Frontend
 
-## Getting Started
+Next.js application (`App Router`, TypeScript, Tailwind CSS) paired with the FastAPI HTTP adapter ([`api/main.py`](../api/main.py)) over the core Python backend (`src/knowledge_assistant`).
 
-First, run the development server:
+## Architecture & Routes
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+- `/` — Authenticated document workspace (PDF selection, local preview without API calls, provider consent, Chroma indexing, grounded Q&A with physical page citations, chat clear/export, session reset, and Supabase-backed saved workspaces)
+- `/login`, `/signup`, `/forgot-password`, `/reset-password` — Account authentication and email OTP password recovery backed by Supabase Auth REST
+- API client & session handling: [`lib/api.ts`](lib/api.ts), [`lib/auth-context.tsx`](lib/auth-context.tsx) (`sessionStorage` token verified against `/api/auth/me` on startup)
+
+## Local Setup
+
+1. **Install backend API dependencies** from the repository root (keeps Streamlit deployment locks separate):
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install -r requirements-api.txt
+   ```
+
+2. **Install frontend dependencies**:
+
+   ```powershell
+   cd frontend
+   npm install
+   ```
+
+3. **Run FastAPI backend and Next.js dev server**:
+
+   ```powershell
+   # Terminal 1 (repository root)
+   .\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+
+   # Terminal 2 (frontend/)
+   npm run dev
+   ```
+
+   Open `http://127.0.0.1:3000`.
+
+## Environment Variables
+
+- **Frontend (`frontend/`)**:
+  - `NEXT_PUBLIC_API_URL` (optional; defaults to `http://<hostname>:8000/api` in the browser or `http://127.0.0.1:8000/api` on the server)
+- **FastAPI Backend (root environment or `.streamlit/secrets.toml`)**:
+  - `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`
+  - `AI_PROVIDER` (`openai` or `gemini`), plus corresponding `OPENAI_*` or `GEMINI_*` keys and models
+  - `ALLOWED_ORIGINS` (optional comma-separated CORS origins; defaults to `http://127.0.0.1:3000,http://localhost:3000`)
+
+## Verification Commands
+
+```powershell
+# From repository root (all offline Python + FastAPI tests)
+.\.venv\Scripts\python.exe -m pytest -q
+
+# From frontend/
+npm run lint
+npx tsc --noEmit
+npm run build
 ```
-
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.

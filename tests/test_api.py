@@ -2,12 +2,15 @@
 from pathlib import Path
 from unittest.mock import Mock
 
-from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 import pytest
 
-import api.main as api_main
-from src.knowledge_assistant.core import Answer, Claim
+pytest.importorskip("fastapi", reason="Optional FastAPI adapter dependencies not installed.")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import api.main as api_main  # noqa: E402
+from src.knowledge_assistant.core import Answer, Claim  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_PDF = ROOT / "data/sample_pdfs/leave.pdf"
@@ -408,5 +411,214 @@ def test_session_state_restore_and_clear_chat(fake_auth, monkeypatch):
     state_after = client.get(f"/api/sessions/{sid}", headers={"Authorization": "Bearer token-a"})
     assert state_after.json()["messages"] == []
     assert state_after.json()["indexed"] is True
+
+
+def test_login_me_recover_and_reset_flows(fake_auth):
+    client = TestClient(api_main.app)
+
+    # Validation failures block before hitting AuthClient
+    bad_login = client.post("/api/auth/login", json={"email": "bad-email", "password": ""})
+    assert bad_login.status_code == 400
+    fake_auth.login.assert_not_called()
+
+    # Valid login + /api/auth/me roundtrip
+    login_res = client.post("/api/auth/login", json={"email": "a@example.com", "password": "password123"})
+    assert login_res.status_code == 200
+    assert login_res.json() == {
+        "token": "token-a",
+        "user": {"id": "00000000-0000-4000-8000-00000000000a", "email": "a@example.com"},
+    }
+    me_res = client.get("/api/auth/me", headers={"Authorization": "Bearer token-a"})
+    assert me_res.status_code == 200
+    assert me_res.json()["user"]["email"] == "a@example.com"
+
+    # Password recovery validates email and delegates cleanly
+    bad_recover = client.post("/api/auth/recover", json={"email": "not-an-email"})
+    assert bad_recover.status_code == 400
+    fake_auth.request_recovery.assert_not_called()
+
+    ok_recover = client.post("/api/auth/recover", json={"email": "a@example.com"})
+    assert ok_recover.status_code == 200
+    assert "reset code" in ok_recover.json()["message"].lower()
+    fake_auth.request_recovery.assert_called_once_with("a@example.com")
+
+    # Password reset enforces numeric code and matching password locally
+    bad_reset = client.post(
+        "/api/auth/reset",
+        json={"email": "a@example.com", "code": "abc", "password": "password123", "confirmation": "password123"},
+    )
+    assert bad_reset.status_code == 400
+    fake_auth.reset_password.assert_not_called()
+
+    ok_reset = client.post(
+        "/api/auth/reset",
+        json={"email": "a@example.com", "code": "123456", "password": "password123", "confirmation": "password123"},
+    )
+    assert ok_reset.status_code == 200
+    fake_auth.reset_password.assert_called_once_with("a@example.com", "123456", "password123")
+
+
+def test_logout_reports_remote_and_cleanup_failures(fake_auth):
+    from src.knowledge_assistant.auth import AuthError
+
+    fake_auth.logout.side_effect = AuthError("Supabase unreachable")
+    eng = Mock()
+    eng.close.side_effect = RuntimeError("locked handle")
+    api_main._SESSIONS["s-lock"] = api_main.WorkspaceSession(
+        session_id="s-lock",
+        user_id="00000000-0000-4000-8000-00000000000a",
+        uploads=[],
+        signature=(),
+        documents=[],
+        total_pages=0,
+        engine=eng,
+    )
+    client = TestClient(api_main.app)
+    res = client.post("/api/auth/logout", headers={"Authorization": "Bearer token-a"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["signed_out"] is True
+    assert body["remote_failed"] is True
+    assert body["cleanup_failed"] is True
+    assert "Remote sign-out could not be confirmed." in body["notice"]
+    assert "Index cleanup failed" in body["notice"]
+    assert api_main._SESSIONS["s-lock"].cleanup_blocked is True
+
+
+def test_preview_multi_sample_pdfs_and_rejects_corrupt_upload(fake_auth, monkeypatch):
+    factory = Mock(side_effect=AssertionError("AI factory must not run on preview"))
+    monkeypatch.setattr(api_main, "configured_assistant", factory)
+    client = TestClient(api_main.app)
+
+    bad = client.post(
+        "/api/documents/preview",
+        headers={"Authorization": "Bearer token-a"},
+        files=[("files", ("bad.pdf", b"not-a-valid-pdf", "application/pdf"))],
+    )
+    assert bad.status_code == 400
+
+    conflict_bytes = (ROOT / "data/sample_pdfs/conflict.pdf").read_bytes()
+    hostile_bytes = (ROOT / "data/sample_pdfs/hostile.pdf").read_bytes()
+    res = client.post(
+        "/api/documents/preview",
+        headers={"Authorization": "Bearer token-a"},
+        files=[
+            ("files", ("conflict.pdf", conflict_bytes, "application/pdf")),
+            ("files", ("hostile.pdf", hostile_bytes, "application/pdf")),
+        ],
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total_pages"] == 4
+    assert len(data["documents"]) == 2
+    assert len(data["selection_signature"]) == 2
+    factory.assert_not_called()
+
+
+def test_index_and_chat_error_sanitization_and_cleanup_block(fake_auth, monkeypatch):
+    client = TestClient(api_main.app)
+
+    # Missing API key blocks indexing without invoking assistant factory
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    no_key = client.post(
+        "/api/documents/index",
+        headers={"Authorization": "Bearer token-a"},
+        data={"consent": "true"},
+        files=[("files", ("leave.pdf", SAMPLE_PDF.read_bytes(), "application/pdf"))],
+    )
+    assert no_key.status_code == 400
+    assert "Configure the" in no_key.json()["detail"]
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
+
+    # Happy index -> duplicate index on same session blocked -> sanitized runtime failure
+    engine = Mock()
+    engine.provider_identity = ("openai", "gpt-4.1-mini", "text-embedding-3-small")
+    engine.ingest.return_value = 2
+    engine.ask.side_effect = RuntimeError("Upstream 401 for key sk-test-secret-do-not-leak")
+    monkeypatch.setattr(api_main, "configured_assistant", lambda cfg: engine)
+
+    indexed = client.post(
+        "/api/documents/index",
+        headers={"Authorization": "Bearer token-a"},
+        data={"consent": "true"},
+        files=[("files", ("leave.pdf", SAMPLE_PDF.read_bytes(), "application/pdf"))],
+    )
+    assert indexed.status_code == 200
+    sid = indexed.json()["session_id"]
+
+    dup = client.post(
+        "/api/documents/index",
+        headers={"Authorization": "Bearer token-a"},
+        data={"consent": "true", "session_id": sid},
+    )
+    assert dup.status_code == 400
+    assert "Reset before indexing" in dup.json()["detail"]
+
+    err_chat = client.post(
+        "/api/chat",
+        headers={"Authorization": "Bearer token-a"},
+        json={"session_id": sid, "question": "How much?", "consent": True},
+    )
+    assert err_chat.status_code == 500
+    assert "sk-test-secret-do-not-leak" not in err_chat.json()["detail"]
+
+    # State reflects provider_changed once server config mutates
+    assert client.get(f"/api/sessions/{sid}", headers={"Authorization": "Bearer token-a"}).json()["provider_changed"] is False
+    monkeypatch.setenv("OPENAI_CHAT_MODEL", "gpt-other")
+    assert client.get(f"/api/sessions/{sid}", headers={"Authorization": "Bearer token-a"}).json()["provider_changed"] is True
+
+    # Failed clear on blocked session returns 409
+    api_main._SESSIONS[sid].cleanup_blocked = True
+    assert client.post(f"/api/sessions/{sid}/clear", headers={"Authorization": "Bearer token-a"}).status_code == 409
+
+
+def test_list_and_save_workspace_from_session_and_delete_unbinds(fake_auth, monkeypatch):
+    from src.knowledge_assistant.persistence import PersistenceError
+
+    engine = Mock()
+    engine.provider_identity = ("openai", "gpt-4.1-mini", "text-embedding-3-small")
+    engine.ingest.return_value = 2
+    monkeypatch.setattr(api_main, "configured_assistant", lambda cfg: engine)
+
+    store = Mock()
+    store.list.return_value = [{"id": "ws-2", "title": "Leave", "created_at": "2026-12-01T00:00:00Z", "status": "ready"}]
+    store.save.return_value = "ws-2"
+    monkeypatch.setattr(api_main, "WorkspaceStore", Mock(return_value=store))
+
+    client = TestClient(api_main.app)
+    listed = client.get("/api/workspaces", headers={"Authorization": "Bearer token-a"})
+    assert listed.status_code == 200
+    assert listed.json()["workspaces"][0]["id"] == "ws-2"
+
+    sid = client.post(
+        "/api/documents/index",
+        headers={"Authorization": "Bearer token-a"},
+        data={"consent": "true"},
+        files=[("files", ("leave.pdf", SAMPLE_PDF.read_bytes(), "application/pdf"))],
+    ).json()["session_id"]
+
+    # User B cannot save User A's session
+    assert client.post(
+        "/api/workspaces/save",
+        headers={"Authorization": "Bearer token-b"},
+        json={"session_id": sid, "title": "Hijack", "messages": []},
+    ).status_code == 404
+
+    saved = client.post(
+        "/api/workspaces/save",
+        headers={"Authorization": "Bearer token-a"},
+        json={"session_id": sid, "title": "  Leave Policy  ", "messages": [{"role": "user", "content": "Days?"}]},
+    )
+    assert saved.status_code == 200
+    assert saved.json() == {"workspace_id": "ws-2", "title": "Leave Policy"}
+    assert client.get(f"/api/sessions/{sid}", headers={"Authorization": "Bearer token-a"}).json()["saved_workspace_id"] == "ws-2"
+
+    # Deleting workspace unbinds active session reference
+    deleted = client.delete("/api/workspaces/ws-2", headers={"Authorization": "Bearer token-a"})
+    assert deleted.status_code == 200
+    assert client.get(f"/api/sessions/{sid}", headers={"Authorization": "Bearer token-a"}).json()["saved_workspace_id"] is None
+
+    store.list.side_effect = PersistenceError("Database unavailable")
+    assert client.get("/api/workspaces", headers={"Authorization": "Bearer token-a"}).status_code == 500
 
 
