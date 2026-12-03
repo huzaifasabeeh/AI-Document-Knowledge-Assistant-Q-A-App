@@ -1,2 +1,2 @@
-# Hosting and deployment CI intentionally share one pinned dependency input.
--r requirements-deployment-lock.txt
+# Pinned FastAPI backend and RAG dependencies.
+-r requirements-lock.txt

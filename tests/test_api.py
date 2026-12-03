@@ -2,15 +2,12 @@
 from pathlib import Path
 from unittest.mock import Mock
 
+from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 import pytest
 
-pytest.importorskip("fastapi", reason="Optional FastAPI adapter dependencies not installed.")
-
-from fastapi.testclient import TestClient  # noqa: E402
-
-import api.main as api_main  # noqa: E402
-from src.knowledge_assistant.core import Answer, Claim  # noqa: E402
+import api.main as api_main
+from src.knowledge_assistant.core import Answer, Claim
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE_PDF = ROOT / "data/sample_pdfs/leave.pdf"
@@ -20,7 +17,7 @@ SAMPLE_PDF = ROOT / "data/sample_pdfs/leave.pdf"
 def isolated_api_state(tmp_path, monkeypatch):
     api_main._SESSIONS.clear()
     api_main._SESSIONS.update({})
-    monkeypatch.setattr(api_main, "SECRETS_PATH", tmp_path / "missing-secrets.toml")
+    monkeypatch.setattr(api_main, "ENV_PATH", tmp_path / "missing.env")
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
     monkeypatch.setenv("AI_PROVIDER", "openai")
@@ -620,5 +617,134 @@ def test_list_and_save_workspace_from_session_and_delete_unbinds(fake_auth, monk
 
     store.list.side_effect = PersistenceError("Database unavailable")
     assert client.get("/api/workspaces", headers={"Authorization": "Bearer token-a"}).status_code == 500
+
+
+def test_env_file_fallback_and_unconfigured_auth_closes_routes(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "SUPABASE_URL=https://from-env.supabase.co\n"
+        "SUPABASE_PUBLISHABLE_KEY=sb_publishable_from_env\n"
+        "AI_PROVIDER=gemini\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(api_main, "ENV_PATH", env_file)
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
+    assert api_main.env_setting("SUPABASE_URL") == "https://from-env.supabase.co"
+    monkeypatch.setenv("SUPABASE_URL", "https://override.supabase.co")
+    assert api_main.env_setting("SUPABASE_URL") == "https://override.supabase.co"
+
+    monkeypatch.setattr(api_main, "ENV_PATH", tmp_path / "missing.env")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_PUBLISHABLE_KEY", raising=False)
+    client = TestClient(api_main.app)
+    assert client.get("/api/health").json()["auth_configured"] is False
+    assert client.post("/api/auth/login", json={"email": "a@example.com", "password": "password123"}).status_code == 503
+    assert client.get("/api/auth/me", headers={"Authorization": "Bearer any"}).status_code == 503
+
+
+def test_invalid_login_recovery_whitespace_and_reset_errors_stay_unauthenticated(fake_auth):
+    from src.knowledge_assistant.auth import AuthError
+
+    client = TestClient(api_main.app)
+    fake_auth.login.side_effect = AuthError("Authentication failed.")
+    bad_login = client.post("/api/auth/login", json={"email": "a@example.com", "password": "wrong"})
+    assert bad_login.status_code == 400
+    assert "token" not in bad_login.json()
+
+    # Whitespace around email is trimmed cleanly before request_recovery
+    ok_recover = client.post("/api/auth/recover", json={"email": " a@example.com "})
+    assert ok_recover.status_code == 200
+    fake_auth.request_recovery.assert_called_with("a@example.com")
+
+    fake_auth.request_recovery.side_effect = AuthError("Authentication service unavailable.")
+    err_recover = client.post("/api/auth/recover", json={"email": "a@example.com"})
+    assert err_recover.status_code == 400
+    assert "unavailable" in err_recover.json()["detail"]
+
+    # Spaced OTP code normalizes to digits; expired/wrong OTP returns 400 with no token
+    spaced_reset = client.post(
+        "/api/auth/reset",
+        json={"email": "a@example.com", "code": "12 34 56", "password": "newpassword1", "confirmation": "newpassword1"},
+    )
+    assert spaced_reset.status_code == 200
+    fake_auth.reset_password.assert_called_with("a@example.com", "123456", "newpassword1")
+
+    fake_auth.reset_password.side_effect = AuthError("That code is invalid or has expired. Request a new code and try again.")
+    expired_reset = client.post(
+        "/api/auth/reset",
+        json={"email": "a@example.com", "code": "000000", "password": "newpassword1", "confirmation": "newpassword1"},
+    )
+    assert expired_reset.status_code == 400
+    assert "invalid or has expired" in expired_reset.json()["detail"]
+    assert "token" not in expired_reset.json()
+
+
+def test_failed_index_cleans_up_allows_retry_and_preview_signature_tracks_content(fake_auth, monkeypatch):
+    err = RuntimeError("secret raw response must not appear")
+    err.code = "credit_balance_exhausted"
+    failed_engine = Mock()
+    failed_engine.ingest.side_effect = err
+    ok_engine = Mock()
+    ok_engine.provider_identity = ("openai", "gpt-4.1-mini", "text-embedding-3-small")
+    ok_engine.ingest.return_value = 2
+    ok_engine.ask.return_value = (
+        Answer(status="answered", claims=[Claim(text="20 days.", source_ids=["c1"])]),
+        {"c1": Document(page_content="20 days.", metadata={"filename": "leave.pdf", "page": 1})},
+    )
+    factory = Mock(side_effect=[failed_engine, ok_engine])
+    monkeypatch.setattr(api_main, "configured_assistant", factory)
+
+    client = TestClient(api_main.app)
+    first_try = client.post(
+        "/api/documents/index",
+        headers={"Authorization": "Bearer token-a"},
+        data={"consent": "true"},
+        files=[("files", ("leave.pdf", SAMPLE_PDF.read_bytes(), "application/pdf"))],
+    )
+    assert first_try.status_code == 500
+    assert "credits are unavailable" in first_try.json()["detail"]
+    assert "secret raw" not in first_try.json()["detail"]
+    failed_engine.close.assert_called_once()
+
+    retry = client.post(
+        "/api/documents/index",
+        headers={"Authorization": "Bearer token-a"},
+        data={"consent": "true"},
+        files=[("files", ("leave.pdf", SAMPLE_PDF.read_bytes(), "application/pdf"))],
+    )
+    assert retry.status_code == 200
+    sid = retry.json()["session_id"]
+
+    # Ask passes clean history without sources; clear keeps index active for follow-up
+    client.post(
+        "/api/chat",
+        headers={"Authorization": "Bearer token-a"},
+        json={"session_id": sid, "question": "Follow up?", "history": [{"role": "user", "content": "Q1"}], "consent": True},
+    )
+    passed_history = ok_engine.ask.call_args.args[1]
+    assert passed_history == [{"role": "user", "content": "Q1"}]
+
+    client.post(f"/api/sessions/{sid}/clear", headers={"Authorization": "Bearer token-a"})
+    ok_engine.close.assert_not_called()
+    assert client.get(f"/api/sessions/{sid}", headers={"Authorization": "Bearer token-a"}).json()["indexed"] is True
+
+    # Preview selection_signature changes even when filename stays identical
+    sig_leave = client.post(
+        "/api/documents/preview",
+        headers={"Authorization": "Bearer token-a"},
+        files=[("files", ("leave.pdf", SAMPLE_PDF.read_bytes(), "application/pdf"))],
+    ).json()["selection_signature"]
+    sig_other = client.post(
+        "/api/documents/preview",
+        headers={"Authorization": "Bearer token-a"},
+        files=[("files", ("leave.pdf", (ROOT / "data/sample_pdfs/conflict.pdf").read_bytes(), "application/pdf"))],
+    ).json()["selection_signature"]
+    assert sig_leave != sig_other
+
+
+def test_cors_env_helpers(monkeypatch):
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://docmind-preview.vercel.app, http://127.0.0.1:3000")
+    assert api_main.allowed_origins() == ["https://docmind-preview.vercel.app", "http://127.0.0.1:3000"]
 
 

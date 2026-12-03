@@ -21,7 +21,8 @@ export class ApiError extends Error {
 export function getApiBase(): string {
   const configured = process.env.NEXT_PUBLIC_API_URL?.trim();
   if (configured) {
-    return configured.replace(/\/+$/, "");
+    const clean = configured.replace(/\/+$/, "");
+    return clean.endsWith("/api") ? clean : `${clean}/api`;
   }
   if (typeof window !== "undefined") {
     return `http://${window.location.hostname}:8000/api`;

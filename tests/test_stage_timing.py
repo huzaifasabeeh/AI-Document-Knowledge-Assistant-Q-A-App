@@ -138,20 +138,14 @@ def test_timing_is_disabled_without_explicit_local_existing_sink(capture, monkey
 
 @pytest.mark.parametrize('saved', [False, True])
 def test_persistence_io_is_distinguished_from_skipped_branch(capture, monkeypatch, saved):
-    from src.knowledge_assistant import persistence_ui as ui
-    class State(dict):
-        __getattr__ = dict.__getitem__
-    state = State(messages=[{'content': SECRET}])
-    if saved:
-        state['saved_workspace_id'] = SECRET
+    from api.main import persist_workspace_chat
+    messages = [{'content': SECRET}]
     store = Mock()
-    monkeypatch.setattr(ui.st, 'session_state', state)
-    monkeypatch.setattr(ui, 'workspace_store', lambda: store)
     with timing.response_timing(capture):
-        ui.persist_chat()
+        persist_workspace_chat(store, SECRET if saved else None, messages)
     rows = events(capture)
     if saved:
-        store.save_chat.assert_called_once_with(SECRET, state['messages'])
+        store.save_chat.assert_called_once_with(SECRET, messages)
         assert any(r['event'] == 'span_end' and r['stage'] == 'workspace_persistence' for r in rows)
     else:
         store.save_chat.assert_not_called()

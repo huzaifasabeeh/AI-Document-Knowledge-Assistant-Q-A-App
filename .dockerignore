@@ -1,8 +1,10 @@
 **
 !Dockerfile
-!requirements-deployment-lock.txt
+!requirements-lock.txt
 !requirements.txt
-!app.py
+!requirements-api.txt
+!api/
+!api/**
 !src/
 !src/**
 !scripts/
