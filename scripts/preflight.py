@@ -48,10 +48,12 @@ def main():
             problems.append(f'{name}: installed {installed}; pinned {expected}')
         else:
             print(f'OK: {name} {installed}')
-    has_key = bool(os.environ.get('OPENAI_API_KEY', '').strip())
+    provider = (os.environ.get('AI_PROVIDER') or 'openai').strip().lower()
+    key_var = f'{provider.upper()}_API_KEY' if provider in ('openai', 'gemini') else 'OPENAI_API_KEY'
+    has_key = bool(os.environ.get(key_var, '').strip())
     print('API key: ' + ('configured (value hidden)' if has_key else 'not configured'))
     if args.require_api_key and not has_key:
-        problems.append('Set OPENAI_API_KEY in the server environment for AI mode.')
+        problems.append(f'Set {key_var} in the server environment for AI mode.')
     if not has_key:
         print('Local PDF preview does not need an API key.')
     print('This does not verify credits, model access, AI quality or deployment readiness.')
@@ -60,7 +62,7 @@ def main():
             print(f'ACTION: {problem}')
         print('Install project dependencies using: python -m pip install -r requirements.txt')
         return 1
-    print('Prerequisites present. Start from the repository root: python -m streamlit run app.py')
+    print('Prerequisites present. Start API from root: python -m uvicorn api.main:app --host 127.0.0.1 --port 8000')
     return 0
 
 

@@ -5,10 +5,10 @@ import json
 import os
 from pathlib import Path
 import time
-import tomllib
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
+from dotenv import dotenv_values
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -25,9 +25,9 @@ from src.knowledge_assistant.core import Assistant, InputError, Upload, extract
 from src.knowledge_assistant.persistence import PersistenceError, WorkspaceStore
 from src.knowledge_assistant.presentation import export_chat, format_answer, provider_error
 from src.knowledge_assistant.providers import configured_assistant, provider_config
-from src.knowledge_assistant.stage_timing import response_timing, span
+from src.knowledge_assistant.stage_timing import persistence_skipped, response_timing, span
 
-SECRETS_PATH = Path(__file__).resolve().parents[1] / ".streamlit" / "secrets.toml"
+ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 SESSION_TTL_SECONDS = 86400 * 7
 
 app = FastAPI(title="Document Knowledge Assistant API", version="1.0.0")
@@ -50,14 +50,13 @@ app.add_middleware(
 
 
 def env_setting(name: str) -> str:
-    """Read environment first, then .streamlit/secrets.toml (matches auth_ui.setting)."""
+    """Read server environment first, then optional local .env file."""
     value = os.environ.get(name, "").strip()
     if value:
         return value
     try:
-        if SECRETS_PATH.is_file():
-            data = tomllib.loads(SECRETS_PATH.read_text(encoding="utf-8"))
-            raw = data.get(name, "")
+        if ENV_PATH.is_file():
+            raw = dotenv_values(ENV_PATH).get(name)
             return str(raw).strip() if raw is not None else ""
     except (OSError, ValueError, TypeError):
         pass
@@ -783,6 +782,18 @@ def load_workspace(req: WorkspaceLoadRequest, dep=Depends(_workspace_store)):
     }
 
 
+def persist_workspace_chat(
+    store: WorkspaceStore,
+    workspace_id: Optional[str],
+    messages: List[Dict[str, Any]],
+) -> None:
+    if workspace_id:
+        with span("workspace_persistence"):
+            store.save_chat(workspace_id, messages)
+    else:
+        persistence_skipped()
+
+
 @app.patch("/api/workspaces/{workspace_id}/chat")
 def save_workspace_chat(
     workspace_id: str,
@@ -791,7 +802,7 @@ def save_workspace_chat(
 ):
     store, _ = dep
     try:
-        store.save_chat(workspace_id, req.messages)
+        persist_workspace_chat(store, workspace_id, req.messages)
         return {"saved": True, "workspace_id": workspace_id}
     except PersistenceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

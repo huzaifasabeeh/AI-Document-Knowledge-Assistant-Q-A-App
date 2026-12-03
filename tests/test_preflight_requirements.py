@@ -22,5 +22,6 @@ def test_cyclic_and_unpinned_inputs_rejected(tmp_path):
 def test_deployment_entrypoint_can_be_checked():
     root = Path(__file__).resolve().parents[1]
     pins = dict(pinned_requirements(root / 'requirements.txt'))
-    assert pins['pyarrow'] == '24.0.0'
-    assert pins['streamlit'] == '1.66.0'
+    assert pins['fastapi'] == '0.165.0'
+    assert pins['uvicorn'] == '0.54.0'
+    assert 'streamlit' not in pins

@@ -1,36 +1,36 @@
-# AI Document Knowledge Assistant & Q&A App
+# AI Document Knowledge Assistant & Q&A App (DocMind)
 
-Streamlit UI with Python, LangChain, session-scoped Chroma retrieval, PDF page
-citations, Supabase accounts and private saved PDFs/chat. OpenAI is the default;
-optional Gemini support is implemented. Local Supabase workflows, real Gemini
-answers, subsequent-turn autosave and source recovery after restored-PDF
-reindexing are verified locally. The latest local 40-case retest met quality
-thresholds, but mandatory every-response latency acceptance failed. Hosted
-acceptance and final client sign-off remain pending.
+Next.js (`frontend/`) + FastAPI (`api/main.py`) document knowledge assistant powered by LangChain, session-scoped Chroma retrieval, physical PDF page citations, Supabase account authentication/recovery, and account-scoped saved workspaces. OpenAI is the default provider; Google Gemini is supported cleanly through server environment configuration.
 
-## Current status — 23 November 2026
+## Architecture & Deployment (Next.js + FastAPI)
 
-All development PRs are merged into main: PR #1 (hosted handoff), PR #11 (local
-evaluation release, deployment lock and scoring guards) and PR #12 (forgot
-password / email code recovery). Current main HEAD is `5192013`. GitHub CI
-tested both `requirements-lock.txt` and `requirements.txt` matrix legs for
-PR #11's head (`192925f`); PR #12 added four files and 177 test lines.
+- **Frontend (`frontend/`):** Next.js App Router + TypeScript + Tailwind CSS (`/`, `/login`, `/signup`, `/forgot-password`, `/reset-password`). Designed for deployment on **Vercel** (`Root Directory: frontend`, setting `NEXT_PUBLIC_API_URL` to your backend URL).
+- **Backend API (`api/main.py`, `src/knowledge_assistant/`):** Authenticated FastAPI server managing ephemeral per-session Chroma indexes (`chromadb.EphemeralClient`), PDF extraction/chunking, provider routing, and Supabase RLS persistence. Packaged via [Dockerfile](Dockerfile), [render.yaml](render.yaml), and [railway.toml](railway.toml) for persistent Python container hosting on **Render** or **Railway**.
+- **Supabase:** Account authentication (signup, email OTP recovery requiring `{{ .Token }}`), `saved_workspaces` RLS table, and private `user-documents` storage bucket.
 
-Hosting follows main with entrypoint `app.py`. The Streamlit Cloud app is at
-`ai-document-knowledge-assistant-q-a-app-f6ozauylzvgbsqda24mnfs.streamlit.app`.
-Exact deployed SHA and installed dependency inventory require hosting/build
-log verification after the latest merges.
+## Local Setup
 
-Latest local quality (run 007): 30/30 correct supported answers, 36/36
-supported citation pairs, 36/36 claims cited and 10/10 appropriate abstentions.
-H03 took 11.8807s, so 39/40 responses met the mandatory <=10.000s browser
-deadline and full-set acceptance failed. Four later bounded diagnostics did not
-reproduce the slowdown; there is no proven bottleneck or performance fix.
-Original failures remain intact. Owner-reported client tolerance is at most 3%
-slow responses (at most 1/40); observed 1/40 = 2.5% is within that tolerance.
+1. **Configure `.env`** (copy [`.env.example`](.env.example) to `.env`, never commit real keys):
+   - Set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `AI_PROVIDER`, and your OpenAI or Gemini keys/models.
+2. **Backend & offline checks** (Python 3.12):
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   .\.venv\Scripts\python.exe scripts/preflight.py
+   .\.venv\Scripts\python.exe -m pytest -q
+   .\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+   ```
+3. **Frontend (`frontend/`)** (Node 22):
+   ```powershell
+   cd frontend
+   npm ci
+   npm run lint
+   npx tsc --noEmit
+   npm run build
+   npm run dev
+   ```
+   Open `http://127.0.0.1:3000`. See [frontend/README.md](frontend/README.md) for frontend routes and environment variables.
 
-Forgot-password (email code recovery) is now implemented and tested. Requires
-Supabase email template with `{{ .Token }}`. See [account auth](docs/16_account_auth.md).
+## Documentation & Evaluation History
 
 - [Recovered database setup](docs/20_database_setup.md)
 - [Reproducible local setup](docs/local_setup_guide.md)
@@ -40,22 +40,12 @@ Supabase email template with `{{ .Token }}`. See [account auth](docs/16_account_
 - [Deployment acceptance checklist](docs/deployment_acceptance_checklist.md)
 - [40-question evaluation candidate](evaluation/heldout/README.md)
 - [Requirements review and remaining work](docs/19_requirements_review.md)
-- [User guide](docs/12_user_guide.md)
 - [Account setup](docs/16_account_auth.md)
 - [Saved workspaces and deletion](docs/17_saved_workspaces.md)
 - [AI provider settings](docs/18_ai_providers.md)
 - [Release and evaluation runbook](docs/13_release_and_evaluation.md)
 
-Install `requirements-lock.txt`, configure Supabase and the selected AI provider
-through environment variables or Streamlit Secrets, then run
-`python -m streamlit run app.py`. A `.env` file is not loaded automatically.
-Preview needs account access but makes no AI API calls. Configure a working AI
-key and models before indexing. Never commit credentials or client documents.
-Install `requirements-dev.txt` and run `python -m pytest -q` for offline checks.
-
-`project/tasks.json` controls GitHub-to-Notion status sync. Sync requires its own
-repository secret and tracker access; see [setup](docs/07_notion_sync_setup.md).
-Do not mark live acceptance complete from code changes or CI alone.
+`project/tasks.json` controls GitHub-to-Notion status sync on `main` (requires `NOTION_TOKEN`; see [setup](docs/07_notion_sync_setup.md)). Do not mark live acceptance complete from code changes or CI alone.
 
 ---
 

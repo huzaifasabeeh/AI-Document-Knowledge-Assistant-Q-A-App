@@ -187,7 +187,15 @@ def main():
                         help='Gitignored local JSON with password_a and password_b; no secrets on command line.')
     args = parser.parse_args()
     if args.credentials_file:
-        config = tomllib.loads((ROOT / '.streamlit/secrets.toml').read_text(encoding='utf-8'))
+        env_path = ROOT / '.env'
+        secrets_path = ROOT / '.streamlit/secrets.toml'
+        if env_path.is_file():
+            from dotenv import dotenv_values
+            config = dict(dotenv_values(env_path))
+        elif secrets_path.is_file():
+            config = tomllib.loads(secrets_path.read_text(encoding='utf-8'))
+        else:
+            raise RuntimeError('Missing local .env configuration.')
         if config.get('SUPABASE_URL') != BASE:
             raise RuntimeError('Only the fixed local API is supported.')
         key = config['SUPABASE_PUBLISHABLE_KEY']
